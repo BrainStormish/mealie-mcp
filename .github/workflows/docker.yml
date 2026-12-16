@@ -1,9 +1,7 @@
 name: Build and publish Docker image
 
+# House fork: the image is built on the NAS, so this only runs by hand.
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
