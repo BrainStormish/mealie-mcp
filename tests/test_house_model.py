@@ -24,36 +24,40 @@ def _salmon():
 def test_build_and_validate():
     ings, steps = _salmon()
     ip, lookup = build_ingredients(ings, {}, {})
-    sp = build_steps(steps, lookup, set())
+    sp = build_steps(steps, lookup)
     assert sp[1]["durationSeconds"] == 720 and sp[0]["durationSeconds"] is None
     assert sp[2]["ingredientReferences"] == [{"referenceId": ip[1]["referenceId"]}, {"referenceId": ip[2]["referenceId"]}]
     cook = build_cook_v1(sp, [s.timer for s in steps])
     data = json.loads(cook)
-    assert data["v"] == 1 and data["steps"][sp[1]["id"]]["pos"] == 2
+    assert data["v"] == 1 and data["steps"]["2"] == {"sec": 720, "timer": {"label": "Laks", "whenDone": "Tag laksen ud og lad den hvile"}}
     assert validate_cook_v1(sp, {"cook_v1": cook}) == []
     # a timer step that lost its duration is caught
     sp[1]["durationSeconds"] = None
     assert any("durationSeconds" in p for p in validate_cook_v1(sp, {"cook_v1": cook}))
-    # a step id that no longer exists is caught
-    assert any("does not exist" in p for p in validate_cook_v1(sp[:1], {"cook_v1": cook}))
+    # a position past the last step is caught
+    assert any("not a step position" in p for p in validate_cook_v1(sp[:1], {"cook_v1": cook}))
 
 
-def test_timers_read_back_by_pos_when_ids_change():
+def test_timers_read_back_by_pos_and_drop_when_moved():
     ings, steps = _salmon()
     ip, lookup = build_ingredients(ings, {}, {})
-    sp = build_steps(steps, lookup, set())
+    sp = build_steps(steps, lookup)
     cook = build_cook_v1(sp, [s.timer for s in steps])
-    renamed = [dict(s, id=f"new-{i}") for i, s in enumerate(sp)]
+    renamed = [dict(s, id=f"new-{i}") for i, s in enumerate(sp)]  # Mealie re-ids every save
     t = timers_from_recipe(renamed, {"cook_v1": cook})
     assert t[0] is None and t[1].label == "Laks" and t[2].duration_seconds == 240
+    # a step inserted in Mealie's UI shifts positions: timers drop instead of landing on the wrong step
+    shifted = [sp[0], {"text": "ny", "durationSeconds": None}] + sp[1:]
+    t2 = timers_from_recipe(shifted, {"cook_v1": cook})
+    assert all(x is None for x in t2[:3])
 
 
 def test_bad_inputs():
     ings, steps = _salmon()
     _, lookup = build_ingredients(ings, {}, {})
-    for bad in ([StepIn(text="x", uses=["fløde"])], [StepIn(text="x", id="nope")]):
+    for bad in ([StepIn(text="x", uses=["fløde"])], [StepIn(text="  ")]):
         try:
-            build_steps(bad, lookup, set())
+            build_steps(bad, lookup)
             raise AssertionError("should fail")
         except HouseError:
             pass

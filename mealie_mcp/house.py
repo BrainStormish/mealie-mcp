@@ -141,10 +141,10 @@ class House:
 
         old_steps = current.get("recipeInstructions") or []
         if steps is not None:
-            step_payload = build_steps(steps, lookup, {str(s.get("id")) for s in old_steps})
+            step_payload = build_steps(steps, lookup)
             timers: list[Optional[Timer]] = [s.timer for s in steps]
         else:
-            # Steps unchanged: send them back exactly, ids included, and keep their timers.
+            # Steps unchanged: send them back as they are and keep their timers.
             valid_refs = set(lookup.values())
             step_payload = []
             for s in old_steps:
@@ -163,12 +163,17 @@ class House:
         saved = await self.m.put(f"/api/recipes/{current['slug']}", body)
         saved = await self.recipe(saved.get("slug") or current["slug"])
 
-        sent_ids = [str(s["id"]) for s in step_payload]
-        got_ids = [str(s.get("id")) for s in saved.get("recipeInstructions") or []]
+        sent_refs = [i.get("referenceId") for i in body.get("recipeIngredient") or []]
+        got_refs = [i.get("referenceId") for i in saved.get("recipeIngredient") or []]
+        got_steps = saved.get("recipeInstructions") or []
         problems = validate_cook_v1(saved.get("recipeInstructions") or [], saved.get("extras"))
         view = await self.house_view(saved)
         view["check"] = {
-            "step_ids_kept": sent_ids == got_ids,
+            "ingredient_refs_kept": sent_refs == got_refs,
+            "steps": len(got_steps) == len(step_payload)
+            and all(a["text"] == b.get("text") and a.get("durationSeconds") == b.get("durationSeconds")
+                    for a, b in zip(step_payload, got_steps)),
+            "timers": sum(1 for t in timers if t),
             "cook_v1_problems": problems,
         }
         return view
@@ -194,8 +199,8 @@ class House:
             raise HouseError("name is empty")
         if not ingredients or not steps:
             raise HouseError("a recipe needs ingredients and steps")
-        if any(s.id for s in steps) or any(i.ref for i in ingredients):
-            raise HouseError("a new recipe has no step ids or ingredient refs; use update_recipe to edit")
+        if any(i.ref for i in ingredients):
+            raise HouseError("a new recipe has no ingredient refs; use update_recipe to edit")
         if not allow_duplicate:
             found = await self.m.get("/api/recipes", {"search": name.strip(), "perPage": 10})
             dupes = [r for r in found.get("items", []) if _cf(r.get("name") or "") == _cf(name)]
@@ -269,7 +274,7 @@ class House:
     async def _week_entries(self, monday, sunday) -> list[dict]:
         data = await self.m.get(
             "/api/households/mealplans",
-            {"start_date": monday.isoformat(), "end_date": sunday.isoformat(), "perPage": -1},
+            {"start_date": monday.isoformat(), "end_date": sunday.isoformat(), "perPage": -1, "include_week_entries": True},
         )
         return [
             e
@@ -421,7 +426,7 @@ class House:
                 b: dict[str, Any] = {
                     "shoppingListId": sl["id"],
                     "checked": False,
-                    "quantity": a.quantity if a.quantity is not None else 1,
+                    "quantity": a.quantity if a.quantity is not None else (1 if a.food else 0),
                     "note": (a.text or "").strip(),
                     "extras": {"source": "staples" if staples else a.source},
                 }

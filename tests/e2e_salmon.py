@@ -85,26 +85,30 @@ async def main() -> int:
         good &= ok(all(s["uses"] for s in saved["steps"][1:6]), "steps 2-6 link their ingredients")
         good &= ok(len(saved["steps"][4]["uses"]) == 2, "step 5 uses green beans and salt")
 
-        ids_before = [s["id"] for s in saved["steps"]]
-        # Edit 1: change servings only (steps untouched)
-        e1 = await h.update_recipe(saved["slug"], servings=2, description=saved["description"] + " ")
-        ids_e1 = [s["id"] for s in e1["steps"]]
-        good &= ok(ids_e1 == ids_before, "step ids kept when steps are not touched")
-        # Edit 2: reword step 4, keep ids
-        steps2 = [StepIn(id=s["id"], text=s["text"], title=s["title"], uses=s["uses"],
+        refs_before = [i["ref"] for i in saved["ingredients"]]
+        links_before = [s["uses"] for s in saved["steps"]]
+        # Edit 1: description only (steps untouched)
+        e1 = await h.update_recipe(saved["slug"], description=saved["description"].strip() + " ")
+        good &= ok(e1["check"]["timers"] == 3 and not e1["check"]["cook_v1_problems"], "timers kept when steps are not touched")
+        good &= ok([s["uses"] for s in e1["steps"]] == links_before, "step links kept when steps are not touched")
+        # Edit 2: reword step 4 and change an amount, passing refs back
+        steps2 = [StepIn(text=s["text"], title=s["title"], uses=s["uses"],
                          timer=Timer(label=s["timer"]["label"], when_done=s["timer"]["when_done"],
                                      seconds=s["duration_seconds"]) if s["timer"] else None)
                   for s in e1["steps"]]
         steps2[3].text = "Bag laksen 12 min ved 200 °C, til den lige er gennemstegt."
-        e2 = await h.update_recipe(saved["slug"], steps=steps2)
-        ids_e2 = [s["id"] for s in e2["steps"]]
-        good &= ok(ids_e2 == ids_e1, "step ids kept when a step is edited")
-        good &= ok(not e2["check"]["cook_v1_problems"] and e2["cook_v1"] == "ok", "cook_v1 valid after edit")
+        ings2 = [IngredientIn(ref=i["ref"], key=i["ref"], quantity=i["quantity"], unit=i["unit"], food=i["food"],
+                              note=i["note"], section=i["section"]) for i in e1["ingredients"]]
+        ings2[2].quantity = 320
+        e2 = await h.update_recipe(saved["slug"], ingredients=ings2, steps=steps2)
+        good &= ok(e2["check"]["ingredient_refs_kept"] and [i["ref"] for i in e2["ingredients"]] == refs_before, "ingredient refs kept on edit")
+        good &= ok([s["uses"] for s in e2["steps"]] == links_before, "step links kept on edit")
+        good &= ok(e2["check"]["steps"] and not e2["check"]["cook_v1_problems"] and e2["cook_v1"] == "ok", "cook_v1 valid after edit")
         back = await h.house_view(await h.recipe(saved["slug"]))
-        good &= ok([s["id"] for s in back["steps"]] == ids_e2, "read back gives the same step ids")
-        good &= ok(back["steps"][3]["timer"] == {"label": "Laks", "when_done": "Tag laksen ud og lad den hvile"},
-                   "salmon timer label and when-done read back")
-        print("ids:", json.dumps({"saved": ids_before, "edit1": ids_e1, "edit2": ids_e2}))
+        good &= ok(back["steps"][3]["timer"] == {"label": "Laks", "when_done": "Tag laksen ud og lad den hvile"}
+                   and back["steps"][3]["text"].startswith("Bag laksen 12 min ved"), "salmon timer and edited text read back")
+        good &= ok(back["ingredients"][2]["quantity"] == 320, "edited amount read back")
+        print("cook_v1:", (await h.recipe(saved["slug"]))["extras"]["cook_v1"])
 
         # Week on a scratch Monday far ahead, then removed again.
         wk = await h.set_week("2027-03-01", [DishIn(recipe=saved["slug"], cook_by="2027-03-03")], replace=True)

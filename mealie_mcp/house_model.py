@@ -80,7 +80,6 @@ class StepIn(BaseModel):
     """One cooking step."""
 
     text: str = Field(description="The instruction in Danish, with explicit times ('Bag 12 min.')")
-    id: Optional[str] = Field(default=None, description="Existing step id from get_recipe; pass it back when editing")
     title: Optional[str] = Field(default=None, description="Section heading that starts here, if any")
     uses: list[str] = Field(default_factory=list, description="Ingredient keys or refs this step uses")
     timer: Optional[Timer] = Field(default=None, description="The step's timer, if it has one")
@@ -109,15 +108,33 @@ def parse_cook_v1(extras: dict | None) -> tuple[dict, str]:
 
 
 def build_cook_v1(steps: list[dict], timers: list[Optional[Timer]]) -> str:
-    """Build the extras.cook_v1 string for Mealie steps (as returned or sent), aligned with timers."""
+    """Build the extras.cook_v1 string, keyed by step position (1-based).
+
+    Mealie 3.33 gives every step a new id on every save, even when the id is sent back, so ids
+    can't be keys. Each entry carries `sec`, the step's durationSeconds when it was written: a
+    reader applies the timer only if the step at that position still has that duration, so a
+    step moved or inserted in Mealie's web UI drops its timer instead of showing a wrong one.
+    """
     if len(steps) != len(timers):
         raise HouseError("internal: steps and timers differ in length")
     out: dict[str, Any] = {}
     for pos, (step, timer) in enumerate(zip(steps, timers), start=1):
         if timer is None:
             continue
-        out[str(step["id"])] = {"pos": pos, "timer": {"label": timer.label.strip(), "whenDone": timer.when_done.strip()}}
+        out[str(pos)] = {
+            "sec": step.get("durationSeconds"),
+            "timer": {"label": timer.label.strip(), "whenDone": timer.when_done.strip()},
+        }
     return json.dumps({"v": 1, "steps": out}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _entry_for(cmap: dict, pos: int, step: dict) -> Optional[dict]:
+    e = cmap.get(str(pos))
+    if not isinstance(e, dict) or not isinstance(e.get("timer"), dict):
+        return None
+    if not step.get("durationSeconds") or e.get("sec") != step.get("durationSeconds"):
+        return None
+    return e
 
 
 def validate_cook_v1(steps: list[dict], extras: dict | None) -> list[str]:
@@ -128,36 +145,34 @@ def validate_cook_v1(steps: list[dict], extras: dict | None) -> list[str]:
     if status != "ok":
         return [status]
     problems: list[str] = []
-    by_id = {str(s.get("id")): (i, s) for i, s in enumerate(steps, start=1)}
-    for sid, entry in cmap.items():
-        if sid not in by_id:
-            problems.append(f"cook_v1 step {sid} does not exist")
+    for key, entry in cmap.items():
+        if not key.isdigit() or not 1 <= int(key) <= len(steps):
+            problems.append(f"cook_v1 key {key} is not a step position (1..{len(steps)})")
             continue
-        pos, step = by_id[sid]
+        pos = int(key)
+        step = steps[pos - 1]
         if not isinstance(entry, dict) or not isinstance(entry.get("timer"), dict):
-            problems.append(f"cook_v1 step {sid} has no timer object")
+            problems.append(f"step {pos}: no timer object")
             continue
         t = entry["timer"]
         if not str(t.get("label", "")).strip() or not str(t.get("whenDone", "")).strip():
             problems.append(f"step {pos}: timer needs label and whenDone")
         if not step.get("durationSeconds"):
             problems.append(f"step {pos}: timer step has no durationSeconds")
-        if entry.get("pos") != pos:
-            problems.append(f"step {pos}: cook_v1 pos is {entry.get('pos')}")
+        elif entry.get("sec") != step.get("durationSeconds"):
+            problems.append(f"step {pos}: cook_v1 sec {entry.get('sec')} != durationSeconds {step.get('durationSeconds')}")
     return problems
 
 
 def timers_from_recipe(steps: list[dict], extras: dict | None) -> list[Optional[Timer]]:
-    """Read back each step's timer (by id, falling back to pos), for re-writing on update."""
+    """Read back each step's timer by position, for showing and for re-writing on update."""
     cmap, status = parse_cook_v1(extras)
-    by_pos = {e.get("pos"): e for e in cmap.values() if isinstance(e, dict)} if status == "ok" else {}
     out: list[Optional[Timer]] = []
     for pos, s in enumerate(steps, start=1):
-        entry = cmap.get(str(s.get("id"))) if status == "ok" else None
-        entry = entry or by_pos.get(pos)
-        t = (entry or {}).get("timer") if isinstance(entry, dict) else None
-        if t and s.get("durationSeconds"):
+        e = _entry_for(cmap, pos, s) if status == "ok" else None
+        if e:
             try:
+                t = e["timer"]
                 out.append(Timer(label=t["label"], when_done=t["whenDone"], seconds=int(s["durationSeconds"])))
                 continue
             except (KeyError, ValueError, TypeError):
@@ -210,20 +225,12 @@ def build_ingredients(
     return out, lookup
 
 
-def build_steps(steps: list[StepIn], lookup: dict[str, str], existing_ids: set[str]) -> list[dict]:
-    """Mealie step dicts. Keeps the ids of existing steps; new steps get a fresh uuid."""
+def build_steps(steps: list[StepIn], lookup: dict[str, str]) -> list[dict]:
+    """Mealie step dicts. Mealie assigns step ids itself (new ones on every save)."""
     out: list[dict] = []
-    seen: set[str] = set()
     for pos, st in enumerate(steps, start=1):
         if not st.text.strip():
             raise HouseError(f"step {pos} has no text")
-        sid = st.id
-        if sid is not None and sid not in existing_ids:
-            raise HouseError(f"step {pos}: id {sid} is not a step of this recipe; leave id out for a new step")
-        if sid in seen:
-            raise HouseError(f"step {pos}: id {sid} is used twice")
-        sid = sid or str(uuid.uuid4())
-        seen.add(sid)
         refs = []
         for u in st.uses:
             r = lookup.get(u.strip().casefold())
@@ -233,7 +240,6 @@ def build_steps(steps: list[StepIn], lookup: dict[str, str], existing_ids: set[s
                 refs.append(r)
         out.append(
             {
-                "id": sid,
                 "title": (st.title or "").strip(),
                 "summary": "",
                 "text": st.text.strip(),
@@ -283,7 +289,6 @@ def recipe_house(r: dict, link: Optional[str] = None) -> dict:
         out_steps.append(
             {
                 "pos": pos,
-                "id": s.get("id"),
                 "title": s.get("title") or None,
                 "text": s.get("text"),
                 "uses": [x.get("referenceId") for x in s.get("ingredientReferences") or []],

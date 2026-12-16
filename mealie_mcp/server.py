@@ -152,9 +152,9 @@ async def search_recipes(
 
 @mcp.tool(annotations=READ)
 async def get_recipe(slug: str) -> dict[str, Any]:
-    """Get a full recipe in the house format: ingredients with their ref, steps with their id,
-    the ingredients each step uses, step durations and timers (label, when done), tags,
-    categories and notes. Pass refs and step ids back to update_recipe to keep links."""
+    """Get a full recipe in the house format: ingredients with their ref, numbered steps with the
+    ingredient refs each step uses, step durations and timers (label, when done), tags,
+    categories and notes. Pass refs back to update_recipe to keep step links."""
     return await house().house_view(await house().recipe(slug))
 
 
@@ -226,9 +226,9 @@ async def update_recipe(
     steps: list[StepIn] | None = None,
 ) -> dict[str, Any]:
     """Edit a recipe. Only what you pass changes. `ingredients` and `steps` each replace the
-    whole list: read the recipe with get_recipe first, and pass back each kept ingredient's `ref`
-    and each kept step's `id` so step links and timers survive. A step without an id is new.
-    Leaving `steps` out keeps every step, its id, its links and its timer."""
+    whole list: read the recipe with get_recipe first, pass back each kept ingredient's `ref` (steps
+    link to it), and pass every step with its `uses` and `timer`. Leaving `steps` out keeps every
+    step, its links and its timer; leaving `ingredients` out keeps them and their refs."""
     return await house().update_recipe(
         slug,
         name=name,
@@ -257,7 +257,8 @@ async def get_meal_plan(start_date: str | None = None, end_date: str | None = No
     end = date.fromisoformat(end_date) if end_date else start + timedelta(days=6)
     data = await mealie().get(
         "/api/households/mealplans",
-        {"start_date": start.isoformat(), "end_date": end.isoformat(), "perPage": -1, "orderBy": "date", "orderDirection": "asc"},
+        {"start_date": start.isoformat(), "end_date": end.isoformat(), "perPage": -1, "orderBy": "date",
+         "orderDirection": "asc", "include_week_entries": True},
     )
     return [House.plan_view(e) for e in data.get("items", [])]
 
