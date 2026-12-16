@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     # Mealie
     mealie_url: AnyHttpUrl
     mealie_api_token: str
+    # Optional address of Mealie for links in replies (tailnet or LAN), e.g. http://nas:9925
+    mealie_public_url: str | None = None
 
     # This server
     public_url: AnyHttpUrl

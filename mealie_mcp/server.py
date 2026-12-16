@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,7 +18,9 @@ from mcp_types import ToolAnnotations
 
 from .auth import MealieOAuthProvider
 from .config import Settings
-from .mealie import MealieClient, plan_entry, recipe_full, recipe_summary, shopping_item
+from .house import STAPLES_LIST, House
+from .house_model import DishIn, IngredientIn, ItemIn, ItemUpdate, NoteIn, StepIn, item_view
+from .mealie import MealieClient, recipe_summary
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("mealie_mcp")
@@ -28,6 +28,7 @@ log = logging.getLogger("mealie_mcp")
 settings = Settings()
 oauth = MealieOAuthProvider(settings)
 _mealie: MealieClient | None = None
+_house: House | None = None
 
 
 def mealie() -> MealieClient:
@@ -35,23 +36,32 @@ def mealie() -> MealieClient:
     return _mealie
 
 
+def house() -> House:
+    assert _house is not None, "Mealie client not initialised"
+    return _house
+
+
 @asynccontextmanager
 async def lifespan(_: MCPServer) -> AsyncIterator[None]:
-    global _mealie
+    global _mealie, _house
     _mealie = MealieClient(str(settings.mealie_url), settings.mealie_api_token)
+    _house = House(_mealie, settings.mealie_public_url)
     try:
         yield
     finally:
         await _mealie.aclose()
         _mealie = None
+        _house = None
 
 
 mcp = MCPServer(
     name="Mealie",
     instructions=(
-        "Tools for the user's self-hosted Mealie instance: search and read recipes, import recipes "
-        "from URLs, manage shopping lists, and plan meals. Dates are ISO (YYYY-MM-DD). Recipes are "
-        "addressed by slug (preferred) or id."
+        "Tools for the household's Mealie: recipes in the house format (Danish, metric, 2 portions, "
+        "steps linked to ingredients, timers checked in code), the week's menu, the shopping list "
+        "Indkøb and the staples list Faste varer. Every recipe is saved with save_recipe; there is no "
+        "delete tool (deleting happens in Mealie's web UI). Never tick shopping items. Dates are ISO "
+        "(YYYY-MM-DD). Recipes are addressed by slug (preferred) or id."
     ),
     auth_server_provider=oauth,
     auth=AuthSettings(
@@ -74,7 +84,6 @@ mcp = MCPServer(
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
 # ---------------------------------------------------------------- custom routes
@@ -143,48 +152,61 @@ async def search_recipes(
 
 @mcp.tool(annotations=READ)
 async def get_recipe(slug: str) -> dict[str, Any]:
-    """Get a full recipe (ingredients, instructions, notes, nutrition) by slug or id."""
-    return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
+    """Get a full recipe in the house format: ingredients with their ref, steps with their id,
+    the ingredients each step uses, step durations and timers (label, when done), tags,
+    categories and notes. Pass refs and step ids back to update_recipe to keep links."""
+    return await house().house_view(await house().recipe(slug))
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+async def preview_recipe_url(url: str) -> Any:
+    """Let Mealie scrape a recipe page and return what it found, WITHOUT saving anything.
+    Use it when you can't read a page yourself (e.g. Nemlig). Then normalise the result into
+    the house format and save it with save_recipe."""
+    return await mealie().post("/api/recipes/test-scrape-url", {"url": url, "useOpenAI": False})
 
 
 @mcp.tool(annotations=WRITE)
-async def import_recipe_from_url(url: str, include_tags: bool = True) -> dict[str, Any]:
-    """Scrape a recipe web page into Mealie. Returns the new recipe."""
-    slug = await mealie().post("/api/recipes/create/url", {"url": url, "includeTags": include_tags})
-    return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
-
-
-@mcp.tool(annotations=WRITE)
-async def create_recipe(
+async def save_recipe(
     name: str,
-    ingredients: list[str],
-    instructions: list[str],
+    ingredients: list[IngredientIn],
+    steps: list[StepIn],
     description: str = "",
-    servings: int | None = None,
-    prep_time: str | None = None,
-    cook_time: str | None = None,
-    total_time: str | None = None,
+    servings: float = 2,
+    prep_minutes: float | None = None,
+    cook_minutes: float | None = None,
+    total_minutes: float | None = None,
     source_url: str | None = None,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    notes: list[NoteIn] | None = None,
+    allow_duplicate: bool = False,
 ) -> dict[str, Any]:
-    """Create a recipe from scratch. Ingredients are free-text lines ("2 cups flour");
-    instructions are one string per step. Times are free text ("20 minutes")."""
-    slug = await mealie().post("/api/recipes", {"name": name})
-    patch: dict[str, Any] = {
-        "description": description,
-        "recipeIngredient": [{"note": line, "display": line} for line in ingredients],
-        "recipeInstructions": [{"text": step} for step in instructions],
-    }
-    if servings is not None:
-        patch["recipeServings"] = servings
-    if prep_time:
-        patch["prepTime"] = prep_time
-    if cook_time:
-        patch["performTime"] = cook_time
-    if total_time:
-        patch["totalTime"] = total_time
-    if source_url:
-        patch["orgURL"] = source_url
-    return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
+    """Save a NEW recipe in the house format. This is the one save step for every source
+    (Nemlig, web, brainstorm, photo).
+
+    House format: Danish text, metric units, 2 portions for hungry adults unless told otherwise,
+    ingredients split into quantity, unit and food (each with a short `key`), steps with explicit
+    times. Each step lists the ingredient keys it `uses`. A step with a timer gets
+    `timer: {label, when_done, minutes}`; the server stores the duration in the step's native
+    durationSeconds and the label and when-done line in extras.cook_v1, and checks both in code.
+    Categories hold the cuisine; tags hold To try, Plan B or Remake. Refuses an exact name
+    duplicate unless allow_duplicate is true. Returns the saved recipe and a `check` block."""
+    return await house().save_recipe(
+        name=name,
+        ingredients=ingredients,
+        steps=steps,
+        description=description,
+        servings=servings,
+        prep_minutes=prep_minutes,
+        cook_minutes=cook_minutes,
+        total_minutes=total_minutes,
+        source_url=source_url,
+        tags=tags or [],
+        categories=categories or [],
+        notes=notes or [],
+        allow_duplicate=allow_duplicate,
+    )
 
 
 @mcp.tool(annotations=WRITE)
@@ -192,76 +214,123 @@ async def update_recipe(
     slug: str,
     name: str | None = None,
     description: str | None = None,
-    ingredients: list[str] | None = None,
-    instructions: list[str] | None = None,
-    servings: int | None = None,
-    prep_time: str | None = None,
-    cook_time: str | None = None,
-    total_time: str | None = None,
-    rating: int | None = None,
+    servings: float | None = None,
+    prep_minutes: float | None = None,
+    cook_minutes: float | None = None,
+    total_minutes: float | None = None,
+    source_url: str | None = None,
+    tags: list[str] | None = None,
+    categories: list[str] | None = None,
+    notes: list[NoteIn] | None = None,
+    ingredients: list[IngredientIn] | None = None,
+    steps: list[StepIn] | None = None,
 ) -> dict[str, Any]:
-    """Update parts of a recipe. Only the fields you pass are changed; ingredients/instructions
-    replace the whole list when given."""
-    patch: dict[str, Any] = {}
-    if name is not None:
-        patch["name"] = name
-    if description is not None:
-        patch["description"] = description
-    if ingredients is not None:
-        patch["recipeIngredient"] = [{"note": line, "display": line} for line in ingredients]
-    if instructions is not None:
-        patch["recipeInstructions"] = [{"text": step} for step in instructions]
-    if servings is not None:
-        patch["recipeServings"] = servings
-    if prep_time is not None:
-        patch["prepTime"] = prep_time
-    if cook_time is not None:
-        patch["performTime"] = cook_time
-    if total_time is not None:
-        patch["totalTime"] = total_time
-    if rating is not None:
-        patch["rating"] = rating
-    if not patch:
-        raise ValueError("nothing to update")
-    return recipe_full(await mealie().patch(f"/api/recipes/{slug}", patch))
+    """Edit a recipe. Only what you pass changes. `ingredients` and `steps` each replace the
+    whole list: read the recipe with get_recipe first, and pass back each kept ingredient's `ref`
+    and each kept step's `id` so step links and timers survive. A step without an id is new.
+    Leaving `steps` out keeps every step, its id, its links and its timer."""
+    return await house().update_recipe(
+        slug,
+        name=name,
+        description=description,
+        servings=servings,
+        prep_minutes=prep_minutes,
+        cook_minutes=cook_minutes,
+        total_minutes=total_minutes,
+        source_url=source_url,
+        tags=tags,
+        categories=categories,
+        notes=notes,
+        ingredients=ingredients,
+        steps=steps,
+    )
 
 
-_IMAGE_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}
+# ---------------------------------------------------------------- week menu
+
+
+@mcp.tool(annotations=READ)
+async def get_meal_plan(start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
+    """Get meal plan entries between two dates (inclusive), with week-long menu entries,
+    their scale and their parsed hint. Defaults to today through +6 days."""
+    start = date.fromisoformat(start_date) if start_date else date.today()
+    end = date.fromisoformat(end_date) if end_date else start + timedelta(days=6)
+    data = await mealie().get(
+        "/api/households/mealplans",
+        {"start_date": start.isoformat(), "end_date": end.isoformat(), "perPage": -1, "orderBy": "date", "orderDirection": "asc"},
+    )
+    return [House.plan_view(e) for e in data.get("items", [])]
 
 
 @mcp.tool(annotations=WRITE)
-async def set_recipe_image(
-    slug: str,
-    image_url: str | None = None,
-    image_base64: str | None = None,
-    extension: Literal["jpg", "jpeg", "png", "webp", "gif"] = "jpg",
+async def set_week(week_start: str, dishes: list[DishIn], replace: bool = True) -> dict[str, Any]:
+    """Write the week's menu: each dish becomes one dinner entry from Monday to Sunday (it is a
+    menu, not a schedule). week_start must be the Monday. Hints are only for dishes that are tied
+    down: cook_by (perishables), day (only if the user asked), after (a remake of another dish's
+    leftovers) and save_portions + save_for on the dish cooked double. Plan B is not an entry.
+    With replace=true, this week's other dinner entries are removed; entries for the same recipe
+    are updated in place, so their ids stay."""
+    return await house().set_week(week_start, dishes, replace)
+
+
+# ---------------------------------------------------------------- shopping
+
+
+@mcp.tool(annotations=READ)
+async def get_shopping_list(list_name: str = "Indkøb", include_checked: bool = False) -> dict[str, Any]:
+    """Get a shopping list by name ("Indkøb" for the week, "Faste varer" for staples) or id,
+    with each item's id, label (shop section), source and state. Unticked items only unless
+    include_checked is true."""
+    sl = await house().list_by_name(list_name, create=False)
+    items = [item_view(i) for i in sl.get("listItems", [])]
+    if not include_checked:
+        items = [i for i in items if not i["checked"]]
+    return {"id": sl["id"], "name": sl["name"], "items": items}
+
+
+@mcp.tool(annotations=WRITE)
+async def write_list(
+    add: list[ItemIn] | None = None,
+    update: list[ItemUpdate] | None = None,
+    remove_ids: list[str] | None = None,
+    list_name: str = "Indkøb",
 ) -> dict[str, Any]:
-    """Set or replace a recipe's picture. Give either image_url (Mealie downloads it) or
-    image_base64 (raw base64 image data, with extension matching its format). Replaces any
-    existing image."""
-    if bool(image_url) == bool(image_base64):
-        raise ValueError("provide exactly one of image_url or image_base64")
-    if image_url:
-        await mealie().post(f"/api/recipes/{slug}/image", {"url": image_url})
-    else:
-        try:
-            content = base64.b64decode(image_base64 or "", validate=True)
-        except (binascii.Error, ValueError) as e:
-            raise ValueError(f"image_base64 is not valid base64: {e}") from e
-        if not content:
-            raise ValueError("image_base64 is empty")
-        await mealie().put_file(
-            f"/api/recipes/{slug}/image", "image", f"image.{extension}", content, _IMAGE_TYPES[extension], {"extension": extension}
-        )
-    return recipe_full(await mealie().get(f"/api/recipes/{slug}"))
+    """Build or change the weekly shopping list. Adds items (each with a label = shop section and
+    a source: plan, staples or hand), updates quantity, unit, label or state (in_basket after
+    filling the Nemlig basket), and removes items. Never ticks or unticks anything. Never removes
+    items added by Siri or by hand: those are refused and reported. Mealie may merge a new item
+    into an existing one with the same food; the reply says how many merged."""
+    return await house().write_items(list_name, add or [], update or [], remove_ids or [], staples=False)
 
 
-@mcp.tool(annotations=DESTRUCTIVE)
-async def delete_recipe(slug: str) -> str:
-    """Permanently delete a recipe by slug. Confirm with the user first."""
-    await mealie().delete(f"/api/recipes/{slug}")
-    return f"Deleted recipe {slug}"
+@mcp.tool(annotations=WRITE)
+async def edit_staples(
+    add: list[ItemIn] | None = None,
+    update: list[ItemUpdate] | None = None,
+    remove_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Edit the weekly staples list "Faste varer" (food staples, plan B, housekeeping, baby),
+    with labels as its sections. Items here may be removed freely. Use set_food_prefs for the
+    preferred Nemlig product."""
+    return await house().write_items(STAPLES_LIST, add or [], update or [], remove_ids or [], staples=True)
 
+
+@mcp.tool(annotations=WRITE)
+async def set_food_prefs(food: str, pantry: bool | None = None, nemlig_product: str | None = None) -> dict[str, Any]:
+    """Remember things about a food: pantry=true marks a pantry basic that never goes on the list
+    (salt, oil, pepper); nemlig_product is the preferred product for basket filling
+    (e.g. 'Arla Øko letmælk 1 l'). Pass an empty string to forget the product."""
+    return await house().set_food_prefs(food, pantry, nemlig_product)
+
+
+@mcp.tool(annotations=WRITE)
+async def log_cooked(
+    slug: str, plan_entry_id: int | None = None, when: str | None = None, note: str | None = None
+) -> dict[str, Any]:
+    """Mark a recipe as cooked: adds a timeline event "Lavet" (with the plan entry id, so remake
+    hints clear) and sets last made. An optional note ("less salt next time") is added as a
+    comment event. `when` is ISO date-time, default now."""
+    return await house().log_cooked(slug, plan_entry_id, when, note)
 
 @mcp.tool(annotations=READ)
 async def list_tags_and_categories() -> dict[str, list[str]]:
@@ -274,7 +343,6 @@ async def list_tags_and_categories() -> dict[str, list[str]]:
     }
 
 
-# ---------------------------------------------------------------- shopping lists
 
 @mcp.tool(annotations=READ)
 async def list_shopping_lists() -> list[dict[str, Any]]:
@@ -282,110 +350,6 @@ async def list_shopping_lists() -> list[dict[str, Any]]:
     data = await mealie().get("/api/households/shopping/lists", {"perPage": -1})
     return [{"id": s["id"], "name": s["name"]} for s in data.get("items", [])]
 
-
-@mcp.tool(annotations=READ)
-async def get_shopping_list(list_id: str, include_checked: bool = False) -> dict[str, Any]:
-    """Get a shopping list with its items. Unchecked items only unless include_checked=true."""
-    s = await mealie().get(f"/api/households/shopping/lists/{list_id}")
-    items = [shopping_item(i) for i in s.get("listItems", [])]
-    if not include_checked:
-        items = [i for i in items if not i["checked"]]
-    return {"id": s["id"], "name": s["name"], "items": items}
-
-
-@mcp.tool(annotations=WRITE)
-async def add_shopping_items(list_id: str, items: list[str]) -> dict[str, Any]:
-    """Add free-text items ("2 lemons", "olive oil") to a shopping list."""
-    payload = [{"shoppingListId": list_id, "note": text.strip(), "checked": False} for text in items if text.strip()]
-    if not payload:
-        raise ValueError("no items given")
-    res = await mealie().post("/api/households/shopping/items/create-bulk", payload)
-    created = res.get("createdItems", res) if isinstance(res, dict) else res
-    return {"added": [shopping_item(i) for i in created]}
-
-
-@mcp.tool(annotations=WRITE)
-async def update_shopping_item(
-    item_id: str,
-    checked: bool | None = None,
-    text: str | None = None,
-    quantity: float | None = None,
-) -> dict[str, Any]:
-    """Check/uncheck, rename or change the quantity of one shopping list item."""
-    item = await mealie().get(f"/api/households/shopping/items/{item_id}")
-    if checked is not None:
-        item["checked"] = checked
-    if text is not None:
-        item["note"] = text
-        item["display"] = text
-        item["food"] = None
-        item["foodId"] = None
-        item["unit"] = None
-        item["unitId"] = None
-    if quantity is not None:
-        item["quantity"] = quantity
-    return shopping_item(await mealie().put(f"/api/households/shopping/items/{item_id}", item))
-
-
-@mcp.tool(annotations=DESTRUCTIVE)
-async def delete_shopping_items(item_ids: list[str]) -> str:
-    """Remove items from a shopping list by item id."""
-    for item_id in item_ids:
-        await mealie().delete(f"/api/households/shopping/items/{item_id}")
-    return f"Deleted {len(item_ids)} item(s)"
-
-
-@mcp.tool(annotations=WRITE)
-async def add_recipe_to_shopping_list(list_id: str, recipe_id: str, scale: float = 1.0) -> dict[str, Any]:
-    """Add all ingredients of a recipe (by recipe id, not slug) to a shopping list."""
-    await mealie().post(
-        f"/api/households/shopping/lists/{list_id}/recipe/{recipe_id}",
-        {"recipeIncrementQuantity": scale},
-    )
-    return await get_shopping_list(list_id)
-
-
-# ---------------------------------------------------------------- meal plans
-
-@mcp.tool(annotations=READ)
-async def get_meal_plan(start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
-    """Get meal plan entries between two dates (inclusive). Defaults to today through +6 days."""
-    start = date.fromisoformat(start_date) if start_date else date.today()
-    end = date.fromisoformat(end_date) if end_date else start + timedelta(days=6)
-    data = await mealie().get(
-        "/api/households/mealplans",
-        {"start_date": start.isoformat(), "end_date": end.isoformat(), "perPage": -1, "orderBy": "date", "orderDirection": "asc"},
-    )
-    return [plan_entry(e) for e in data.get("items", [])]
-
-
-@mcp.tool(annotations=WRITE)
-async def add_meal_plan_entry(
-    day: str,
-    entry_type: Literal["breakfast", "lunch", "dinner", "side", "snack", "drink", "dessert"] = "dinner",
-    recipe_id: str | None = None,
-    title: str | None = None,
-    note: str | None = None,
-) -> dict[str, Any]:
-    """Plan a meal on a date (YYYY-MM-DD). Give a recipe_id (from search_recipes/get_recipe)
-    or a free-text title for something not in Mealie."""
-    if not recipe_id and not title:
-        raise ValueError("provide recipe_id or title")
-    body: dict[str, Any] = {"date": date.fromisoformat(day).isoformat(), "entryType": entry_type}
-    if recipe_id:
-        body["recipeId"] = recipe_id
-    if title:
-        body["title"] = title
-    if note:
-        body["text"] = note
-    return plan_entry(await mealie().post("/api/households/mealplans", body))
-
-
-@mcp.tool(annotations=DESTRUCTIVE)
-async def delete_meal_plan_entry(entry_id: str) -> str:
-    """Remove a meal plan entry by its id (from get_meal_plan)."""
-    await mealie().delete(f"/api/households/mealplans/{entry_id}")
-    return f"Deleted meal plan entry {entry_id}"
 
 
 # ---------------------------------------------------------------- escape hatch

@@ -8,7 +8,34 @@ A remote MCP server for [Mealie](https://mealie.io) that you can add to Claude a
 - Only allows the Claude callback URLs as OAuth redirects, so nobody can register a phishing client against your login page
 - Failed-login lockout (5 attempts → 5 minute cool-off per IP)
 
-## Tools
+## Tools (house fork)
+
+This fork ([BrainStormish/mealie-mcp](https://github.com/BrainStormish/mealie-mcp), branch `house-tools`) writes the
+recipe-app house data model (see `docs/spec.md` in the recipe-app repo, "Data model in Mealie"). Rules live in
+`mealie_mcp/house_model.py` and are checked in code, not in the prompt.
+
+| Tool | What it does |
+|---|---|
+| `search_recipes` / `get_recipe` | Search; full recipe with ingredient refs, step ids, step links, durations and timers |
+| `preview_recipe_url` | Mealie scrapes a page and returns it **without saving** (for pages Claude can't read, e.g. Nemlig) |
+| `save_recipe` | The one save step: structured ingredients, steps linked to ingredients, `durationSeconds`, `extras.cook_v1` built and validated; refuses exact-name duplicates |
+| `update_recipe` | Edits; sends existing step ids and ingredient refs back, keeps timers when steps are untouched |
+| `get_meal_plan` / `set_week` | Week-long dinner entries (Monday to Sunday) with `hint:` lines (`after`, `cookBy`, `day`, `save`, `for`) |
+| `get_shopping_list` / `write_list` | The weekly list "Indkøb": items with label and `extras.source`/`state`; never ticks; never removes Siri or hand items |
+| `edit_staples` | The staples list "Faste varer" |
+| `set_food_prefs` | Food `extras.pantry` and `extras.nemlig_product` |
+| `log_cooked` | Timeline event "Lavet" (`eventMessage: plan=<entry id>`), last made, optional note as a comment event |
+| `list_tags_and_categories` / `list_shopping_lists` / `mealie_get` | Read-only helpers |
+
+Removed from upstream on purpose: `delete_recipe` (no delete tool), the free-text `create_recipe`/`update_recipe`,
+`import_recipe_from_url` (every save goes through `save_recipe`), `set_recipe_image` (no photos in v1), and the
+item/plan tools that could tick or delete anything (`update_shopping_item`, `delete_shopping_items`,
+`add_shopping_items`, `add_recipe_to_shopping_list`, `add_meal_plan_entry`, `delete_meal_plan_entry`).
+
+Tests: `python tests/test_house_model.py` (pure), `python tests/e2e_salmon.py` (against a real Mealie, slice 2 pass check).
+
+## Upstream tools (for reference)
+
 
 | Tool | What it does |
 |---|---|
