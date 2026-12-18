@@ -345,6 +345,21 @@ async def mark_ordered(week_start: str) -> dict[str, Any]:
     return await house().mark_ordered(week_start)
 
 
+@mcp.tool(annotations=READ)
+async def plan_b_status() -> list[dict[str, Any]]:
+    """Every Plan B dish (tag Plan B) and whether its ingredients are at home: klar or mangler.
+    Cooking a Plan B dish uses them up (mangler), and buying items written with plan_b=<slug>
+    makes it klar again when mark_ordered runs."""
+    return await house().plan_b_status()
+
+
+@mcp.tool(annotations=WRITE)
+async def set_plan_b_state(slug: str, state: Literal["klar", "mangler"]) -> dict[str, Any]:
+    """Record that a Plan B dish has its ingredients at home (klar) or not (mangler), when Mag
+    says so in chat. Buying and cooking update it by themselves."""
+    return await house().set_plan_b_state(slug, state)
+
+
 @mcp.tool(annotations=WRITE)
 async def edit_staples(
     add: list[ItemIn] | None = None,

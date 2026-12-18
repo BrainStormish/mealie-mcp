@@ -103,3 +103,22 @@ def test_week_record_round_trip():
     tj = advance_week(parse_week_text("week: state=i_kurven"), "tjekket", "x")
     assert tj["state"] == "i_kurven"  # an earlier state never undoes a later one
     assert parse_week_text("Bare en note")["summary"] == "Bare en note"
+
+
+def test_waits_for_in_cook_v1():
+    import json
+    from mealie_mcp.house_model import Timer, build_cook_v1, waits_from_recipe, validate_cook_v1, HouseError
+    steps = [{"durationSeconds": 600}, {"durationSeconds": None}, {"durationSeconds": None}]
+    timers = [Timer(label="Laks", when_done="Tag den ud", minutes=10), None, None]
+    raw = build_cook_v1(steps, timers, [[], [], [1]])
+    data = json.loads(raw)
+    assert data["steps"]["3"] == {"waitsFor": [1]}
+    extras = {"cook_v1": raw}
+    assert waits_from_recipe(steps, extras) == [[], [], [1]]
+    assert validate_cook_v1(steps, extras) == []
+    try:
+        build_cook_v1(steps, timers, [[], [3], []])
+    except HouseError:
+        pass
+    else:
+        raise AssertionError("a step can't wait for a later or untimed step")

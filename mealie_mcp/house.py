@@ -8,6 +8,8 @@ from typing import Any, Optional
 
 from .house_model import (
     COOK_KEY,
+    PLAN_B_STATES,
+    PLAN_B_SUBJECT,
     PROTECTED_SOURCES,
     DishIn,
     HouseError,
@@ -27,6 +29,7 @@ from .house_model import (
     parse_hint,
     recipe_house,
     timers_from_recipe,
+    waits_from_recipe,
     validate_cook_v1,
     week_bounds,
     WEEK_ENTRY_TYPE,
@@ -148,6 +151,7 @@ class House:
         if steps is not None:
             step_payload = build_steps(steps, lookup)
             timers: list[Optional[Timer]] = [s.timer for s in steps]
+            waits = [s.waits_for for s in steps]
         else:
             # Steps unchanged: send them back as they are and keep their timers.
             valid_refs = set(lookup.values())
@@ -159,10 +163,11 @@ class House:
                 ]
                 step_payload.append(s2)
             timers = timers_from_recipe(old_steps, current.get("extras"))
+            waits = waits_from_recipe(old_steps, current.get("extras"))
         body["recipeInstructions"] = step_payload
 
         extras = dict(current.get("extras") or {})
-        extras[COOK_KEY] = build_cook_v1(step_payload, timers)
+        extras[COOK_KEY] = build_cook_v1(step_payload, timers, waits)
         body["extras"] = extras
 
         saved = await self.m.put(f"/api/recipes/{current['slug']}", body)
@@ -441,7 +446,7 @@ class House:
         """The one tick Claude makes: the week's in-basket items become bought, and the week Bestilt."""
         monday, _ = week_bounds(week_start)
         sl = await self.list_by_name(WEEK_LIST)
-        ticked = []
+        ticked, restocked = [], set()
         for i in sl.get("listItems") or []:
             ex = dict(i.get("extras") or {})
             if i.get("checked") or ex.get("state") != "in_basket" or ex.get("week") not in (monday.isoformat(), None):
@@ -451,8 +456,13 @@ class House:
             body["extras"], body["checked"] = ex, True
             await self.m.put(f"/api/households/shopping/items/{i['id']}", body)
             ticked.append(item_view(i)["text"])
+            if ex.get("planb"):
+                restocked.add(ex["planb"])
+        for slug in sorted(restocked):
+            await self.set_plan_b_state(slug, "klar")
         rec = await self.write_week_record(monday.isoformat(), "bestilt", None)
         return {"week": rec["week"], "state": rec["state"], "ticked": len(ticked), "items": ticked,
+                "plan_b_ready": sorted(restocked) or None,
                 "note": None if ticked else "No items were marked in_basket for this week; nothing was ticked."}
 
     # ------------------------------------------------------------ tags and categories
@@ -581,6 +591,8 @@ class House:
                     "note": (a.text or "").strip(),
                     "extras": {"source": "staples" if staples else a.source},
                 }
+                if a.plan_b:
+                    b["extras"]["planb"] = a.plan_b
                 if week_start and not staples:
                     b["extras"]["week"] = week_start
                     if ordered:
@@ -625,6 +637,39 @@ class House:
         return {"food": f["name"], "extras": f.get("extras") or {}}
 
     # ------------------------------------------------------------ cooked
+
+    # ------------------------------------------------------------ plan B
+
+    async def set_plan_b_state(self, slug: str, state: str) -> dict:
+        """Record that a Plan B dish has its ingredients at home (klar) or not (mangler)."""
+        if state not in PLAN_B_STATES:
+            raise HouseError(f"state must be one of {PLAN_B_STATES}")
+        r = await self.recipe(slug)
+        iso = datetime.now(timezone.utc).isoformat()
+        await self.m.post("/api/recipes/timeline/events", {
+            "recipeId": r["id"], "subject": PLAN_B_SUBJECT, "eventType": "info",
+            "eventMessage": f"state={state}", "timestamp": iso,
+        })
+        return {"recipe": r["slug"], "state": state, "timestamp": iso}
+
+    async def plan_b_status(self) -> list[dict]:
+        """Every Plan B dish and whether its ingredients are at home. The latest of a Plan B event
+        and a Lavet event decides: cooking it uses the ingredients up."""
+        data = await self.m.get("/api/recipes", {"tags": ["plan-b"], "perPage": 50})
+        out = []
+        for r in data.get("items", []):
+            ev = await self.m.get("/api/recipes/timeline/events", {
+                "queryFilter": f'recipeId="{r["id"]}" AND (subject="{PLAN_B_SUBJECT}" OR subject="Lavet")',
+                "orderBy": "timestamp", "orderDirection": "desc", "perPage": 1,
+            })
+            last = (ev.get("items") or [None])[0]
+            state = "mangler"
+            if last and last.get("subject") == PLAN_B_SUBJECT and "state=klar" in (last.get("eventMessage") or ""):
+                state = "klar"
+            out.append({"slug": r["slug"], "name": r["name"], "state": state,
+                        "since": (last or {}).get("timestamp"),
+                        "used_up_by_cooking": bool(last and last.get("subject") == "Lavet")})
+        return out
 
     async def log_cooked(self, slug: str, plan_entry_id: Optional[int], when: Optional[str], note: Optional[str]) -> dict:
         r = await self.recipe(slug)
