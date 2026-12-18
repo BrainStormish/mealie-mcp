@@ -638,6 +638,18 @@ class House:
 
     # ------------------------------------------------------------ cooked
 
+    # ------------------------------------------------------------ ratings
+
+    async def set_rating(self, slug: str, stars: int) -> dict:
+        """The household's verdict on one dish, 1 to 5 stars. 1 means: don't suggest it again."""
+        if not 1 <= stars <= 5:
+            raise HouseError("stars must be 1 to 5")
+        r = await self.recipe(slug)
+        me = await self.m.get("/api/users/self")
+        await self.m.post(f"/api/users/{me['id']}/ratings/{r['slug']}", {"rating": float(stars)})
+        after = await self.recipe(r["slug"])
+        return {"recipe": r["name"], "slug": r["slug"], "stars": stars, "recipe_rating_now": after.get("rating")}
+
     # ------------------------------------------------------------ plan B
 
     async def set_plan_b_state(self, slug: str, state: str) -> dict:

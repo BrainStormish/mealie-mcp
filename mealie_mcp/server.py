@@ -345,6 +345,14 @@ async def mark_ordered(week_start: str) -> dict[str, Any]:
     return await house().mark_ordered(week_start)
 
 
+@mcp.tool(annotations=WRITE)
+async def set_rating(slug: str, stars: int) -> dict[str, Any]:
+    """Rate one recipe 1 to 5 stars when Mag gives a verdict on it in chat. 1 star means the
+    household dislikes the dish: planning never suggests it again. Overwrites this connector's
+    earlier rating of the same recipe."""
+    return await house().set_rating(slug, stars)
+
+
 @mcp.tool(annotations=READ)
 async def plan_b_status() -> list[dict[str, Any]]:
     """Every Plan B dish (tag Plan B) and whether its ingredients are at home: klar or mangler.
