@@ -85,3 +85,21 @@ if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn(); print("ok", name)
+
+
+def test_week_record_round_trip():
+    from mealie_mcp.house_model import advance_week, format_week_text, parse_week_text
+    rec = parse_week_text(None)
+    assert rec["state"] is None and rec["summary"] == ""
+    rec = advance_week(rec, "planlagt", "2026-12-18T19:45:00Z")
+    rec["summary"] = "Laks: enkel klassiker.\nChili: weekendret."
+    text = format_week_text(rec["state"], rec["times"], rec["summary"])
+    assert text.startswith("week: state=planlagt planlagt=2026-12-18T19:45:00Z\n")
+    back = parse_week_text(text)
+    assert back["state"] == "planlagt" and back["summary"].startswith("Laks")
+    back = advance_week(back, "bestilt", "2026-12-19T11:00:00Z")
+    again = advance_week(back, "planlagt", "2026-12-19T12:00:00Z")  # a re-plan after the order
+    assert again["state"] == "bestilt" and again["times"]["planlagt"] == "2026-12-19T12:00:00Z"
+    tj = advance_week(parse_week_text("week: state=i_kurven"), "tjekket", "x")
+    assert tj["state"] == "i_kurven"  # an earlier state never undoes a later one
+    assert parse_week_text("Bare en note")["summary"] == "Bare en note"

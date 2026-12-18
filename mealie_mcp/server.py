@@ -60,7 +60,9 @@ mcp = MCPServer(
         "Tools for the household's Mealie: recipes in the house format (Danish, metric, 2 portions, "
         "steps linked to ingredients, timers checked in code), the week's menu, the shopping list "
         "Indkøb and the staples list Faste varer. Every recipe is saved with save_recipe; there is no "
-        "delete tool (deleting happens in Mealie's web UI). Never tick shopping items. Dates are ISO "
+        "delete tool (deleting happens in Mealie's web UI). Never tick shopping items, except through "
+        "mark_ordered when the user says the order is placed. Start planning and shopping chats with "
+        "week_status. Dates are ISO "
         "(YYYY-MM-DD). Recipes are addressed by slug (preferred) or id."
     ),
     auth_server_provider=oauth,
@@ -295,13 +297,52 @@ async def write_list(
     update: list[ItemUpdate] | None = None,
     remove_ids: list[str] | None = None,
     list_name: str = "Indkøb",
+    week_start: str | None = None,
 ) -> dict[str, Any]:
     """Build or change the weekly shopping list. Adds items (each with a label = shop section and
     a source: plan, staples or hand), updates quantity, unit, label or state (in_basket after
     filling the Nemlig basket), and removes items. Never ticks or unticks anything. Never removes
-    items added by Siri or by hand: those are refused and reported. Mealie may merge a new item
-    into an existing one with the same food; the reply says how many merged."""
-    return await house().write_items(list_name, add or [], update or [], remove_ids or [], staples=False)
+    items added by Siri or by hand, or items already bought: those are refused and reported.
+
+    Always pass week_start (the Monday the items are for): every new item carries that week.
+    When that week is already Bestilt, this is a top-up: food already bought for the week is
+    skipped (reported as skipped_already_bought) and new items are marked top_up; name them in
+    your reply. Mealie may merge a new item into an existing one with the same food; the reply
+    says how many merged."""
+    return await house().write_items(list_name, add or [], update or [], remove_ids or [], staples=False,
+                                     week_start=week_start)
+
+
+# ---------------------------------------------------------------- week record
+
+
+@mcp.tool(annotations=READ)
+async def week_status(week_start: str) -> dict[str, Any]:
+    """Start every planning or shopping chat here. Returns the week record for the Monday
+    week_start: its state (ingen, planlagt, tjekket, i_kurven, bestilt) with the time of each,
+    Claude's summary for the week, the menu with which dishes are cooked, and the Indkøb list's
+    counts by state for that week. The app reads the same record."""
+    return await house().week_status(week_start)
+
+
+@mcp.tool(annotations=WRITE)
+async def set_week_state(
+    week_start: str, state: Literal["planlagt", "i_kurven"], summary: str | None = None
+) -> dict[str, Any]:
+    """Record where the shopping week is. planlagt: the menu and list are written; pass the
+    week's summary (one line of reasoning per dish), which the app shows under the menu.
+    i_kurven: the Nemlig basket is filled (mark each item in_basket with write_list first).
+    Tjekket is set by the app; Bestilt by mark_ordered or the app. A week already Bestilt stays
+    Bestilt."""
+    return await house().write_week_record(week_start, state, summary)
+
+
+@mcp.tool(annotations=WRITE)
+async def mark_ordered(week_start: str) -> dict[str, Any]:
+    """Call this when Mag says the order is placed ("bestilt"). Ticks that week's items marked
+    in_basket as bought (the one tick Claude may make) and sets the week to Bestilt with the time.
+    Nothing else is ticked. The app ticks the matching reminders on its next sync."""
+    return await house().mark_ordered(week_start)
 
 
 @mcp.tool(annotations=WRITE)
@@ -343,6 +384,22 @@ async def list_tags_and_categories() -> dict[str, list[str]]:
         "categories": sorted(c["slug"] for c in cats.get("items", [])),
     }
 
+
+
+@mcp.tool(annotations=WRITE)
+async def rename_tag_or_category(kind: Literal["tag", "category"], old: str, new: str) -> dict[str, Any]:
+    """Rename a tag or a category (by name or slug) everywhere it is used. Refused if `new`
+    already exists. Keep to the fixed tag list in the spec."""
+    return await house().rename_organizer("tags" if kind == "tag" else "categories", old, new)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+async def delete_unused_tags_or_categories(
+    kind: Literal["tag", "category"], names: list[str] | None = None
+) -> dict[str, Any]:
+    """Delete tags or categories that no recipe uses. With names, only those (if unused);
+    without, every unused one. A tag or category in use is never deleted."""
+    return await house().delete_unused_organizers("tags" if kind == "tag" else "categories", names)
 
 
 @mcp.tool(annotations=READ)

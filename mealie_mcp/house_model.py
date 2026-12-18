@@ -456,4 +456,59 @@ def item_view(i: dict) -> dict:
         "checked": i.get("checked", False),
         "source": ex.get("source"),
         "state": ex.get("state"),
+        "week": ex.get("week"),
+        "top_up": ex.get("top_up") == "yes" or None,
     }
+
+
+# ---------------------------------------------------------------- week record
+
+# One meal plan entry per shopping week: entryType "side", title "Uge", Monday to Sunday.
+# First text line: "week: state=bestilt planlagt=<iso> tjekket=<iso> kurven=<iso> bestilt=<iso>",
+# then Claude's summary for the week. A meal plan entry is visible in Mealie's own planner and
+# the app already reads the meal plan, so both see the same record with no extra fetch.
+WEEK_TITLE = "Uge"
+WEEK_ENTRY_TYPE = "side"
+WEEK_STATES = ("planlagt", "tjekket", "i_kurven", "bestilt")
+_STATE_STAMP = {"planlagt": "planlagt", "tjekket": "tjekket", "i_kurven": "kurven", "bestilt": "bestilt"}
+_WEEK_RE = re.compile(r"^week:\s*(.*)$", re.IGNORECASE)
+
+
+def parse_week_text(text: str | None) -> dict[str, Any]:
+    """Split a week record's text into its state, the time each state was reached, and the summary."""
+    lines = (text or "").split("\n")
+    m = _WEEK_RE.match(lines[0].strip()) if lines and lines[0].strip() else None
+    fields: dict[str, str] = {}
+    if m:
+        for part in m.group(1).split():
+            if "=" in part:
+                k, v = part.split("=", 1)
+                fields[k] = v
+        summary = "\n".join(lines[1:]).strip()
+    else:
+        summary = (text or "").strip()
+    state = fields.pop("state", None)
+    if state not in WEEK_STATES:
+        state = None
+    return {"state": state, "times": fields, "summary": summary}
+
+
+def format_week_text(state: str | None, times: dict[str, str], summary: str) -> str:
+    parts = [f"state={state}"] if state else []
+    parts += [f"{k}={times[k]}" for k in ("planlagt", "tjekket", "kurven", "bestilt") if times.get(k)]
+    head = "week: " + " ".join(parts) if parts else ""
+    return "\n".join(x for x in (head, summary.strip()) if x)
+
+
+def advance_week(record: dict[str, Any], state: str, now_iso: str) -> dict[str, Any]:
+    """Move the record to `state` and stamp the time. A later state is never undone by an earlier
+    one (a re-plan after Bestilt stays Bestilt), except that Planlagt starts a fresh week when the
+    week was never ordered."""
+    if state not in WEEK_STATES:
+        raise HouseError(f"state must be one of {WEEK_STATES}")
+    cur = record.get("state")
+    out = {"state": cur, "times": dict(record.get("times") or {}), "summary": record.get("summary") or ""}
+    if cur is None or WEEK_STATES.index(state) >= WEEK_STATES.index(cur) or (state == "planlagt" and cur != "bestilt"):
+        out["state"] = state
+    out["times"][_STATE_STAMP[state]] = now_iso
+    return out
