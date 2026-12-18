@@ -18,6 +18,9 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, model_validator
 
 COOK_KEY = "cook_v1"
+# Plan B dishes: a timeline event "Plan B" with state=klar|mangler; a later Lavet means used up.
+PLAN_B_SUBJECT = "Plan B"
+PLAN_B_STATES = ("klar", "mangler")
 MAX_TIMER_SECONDS = 24 * 3600
 
 
@@ -83,6 +86,11 @@ class StepIn(BaseModel):
     title: Optional[str] = Field(default=None, description="Section heading that starts here, if any")
     uses: list[str] = Field(default_factory=list, description="Ingredient keys or refs this step uses")
     timer: Optional[Timer] = Field(default=None, description="The step's timer, if it has one")
+    waits_for: list[int] = Field(
+        default_factory=list,
+        description="Earlier step numbers (1-based) whose timers this step waits for, e.g. serving waits "
+        "for the salmon and beans. Only steps with a timer count. The app shows Waiting until they ring.",
+    )
 
 
 class NoteIn(BaseModel):
@@ -107,7 +115,7 @@ def parse_cook_v1(extras: dict | None) -> tuple[dict, str]:
         return {}, f"broken: {e}"
 
 
-def build_cook_v1(steps: list[dict], timers: list[Optional[Timer]]) -> str:
+def build_cook_v1(steps: list[dict], timers: list[Optional[Timer]], waits: Optional[list[list[int]]] = None) -> str:
     """Build the extras.cook_v1 string, keyed by step position (1-based).
 
     Mealie 3.33 gives every step a new id on every save, even when the id is sent back, so ids
@@ -117,14 +125,21 @@ def build_cook_v1(steps: list[dict], timers: list[Optional[Timer]]) -> str:
     """
     if len(steps) != len(timers):
         raise HouseError("internal: steps and timers differ in length")
+    waits = waits or [[] for _ in steps]
+    timed = {pos for pos, t in enumerate(timers, start=1) if t is not None}
     out: dict[str, Any] = {}
-    for pos, (step, timer) in enumerate(zip(steps, timers), start=1):
-        if timer is None:
-            continue
-        out[str(pos)] = {
-            "sec": step.get("durationSeconds"),
-            "timer": {"label": timer.label.strip(), "whenDone": timer.when_done.strip()},
-        }
+    for pos, (step, timer, w) in enumerate(zip(steps, timers, waits), start=1):
+        entry: dict[str, Any] = {}
+        if timer is not None:
+            entry["sec"] = step.get("durationSeconds")
+            entry["timer"] = {"label": timer.label.strip(), "whenDone": timer.when_done.strip()}
+        bad = [n for n in w if n not in timed or n >= pos]
+        if bad:
+            raise HouseError(f"step {pos}: waits_for {bad} must be earlier steps that have a timer")
+        if w:
+            entry["waitsFor"] = sorted(set(w))
+        if entry:
+            out[str(pos)] = entry
     return json.dumps({"v": 1, "steps": out}, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -151,6 +166,8 @@ def validate_cook_v1(steps: list[dict], extras: dict | None) -> list[str]:
             continue
         pos = int(key)
         step = steps[pos - 1]
+        if isinstance(entry, dict) and "timer" not in entry and isinstance(entry.get("waitsFor"), list):
+            continue  # a step that only waits for earlier timers
         if not isinstance(entry, dict) or not isinstance(entry.get("timer"), dict):
             problems.append(f"step {pos}: no timer object")
             continue
@@ -162,6 +179,17 @@ def validate_cook_v1(steps: list[dict], extras: dict | None) -> list[str]:
         elif entry.get("sec") != step.get("durationSeconds"):
             problems.append(f"step {pos}: cook_v1 sec {entry.get('sec')} != durationSeconds {step.get('durationSeconds')}")
     return problems
+
+
+def waits_from_recipe(steps: list[dict], extras: dict | None) -> list[list[int]]:
+    """Each step's waitsFor by position, kept when a recipe is updated without new steps."""
+    cmap, status = parse_cook_v1(extras)
+    out = []
+    for pos in range(1, len(steps) + 1):
+        e = cmap.get(str(pos)) if status == "ok" else None
+        w = e.get("waitsFor") if isinstance(e, dict) else None
+        out.append([int(n) for n in w if isinstance(n, int)] if isinstance(w, list) else [])
+    return out
 
 
 def timers_from_recipe(steps: list[dict], extras: dict | None) -> list[Optional[Timer]]:
@@ -267,6 +295,7 @@ def recipe_house(r: dict, link: Optional[str] = None) -> dict:
     """The recipe as the model should see it: refs, step ids, links, durations, timers."""
     steps = r.get("recipeInstructions") or []
     timers = timers_from_recipe(steps, r.get("extras"))
+    waits = waits_from_recipe(steps, r.get("extras"))
     _, status = parse_cook_v1(r.get("extras"))
     problems = validate_cook_v1(steps, r.get("extras"))
     ings = []
@@ -285,7 +314,7 @@ def recipe_house(r: dict, link: Optional[str] = None) -> dict:
             }
         )
     out_steps = []
-    for pos, (s, t) in enumerate(zip(steps, timers), start=1):
+    for pos, (s, t, w) in enumerate(zip(steps, timers, waits), start=1):
         out_steps.append(
             {
                 "pos": pos,
@@ -294,6 +323,7 @@ def recipe_house(r: dict, link: Optional[str] = None) -> dict:
                 "uses": [x.get("referenceId") for x in s.get("ingredientReferences") or []],
                 "duration_seconds": s.get("durationSeconds"),
                 "timer": {"label": t.label, "when_done": t.when_done} if t else None,
+                "waits_for": w or None,
             }
         )
     return {
@@ -418,6 +448,9 @@ class ItemIn(BaseModel):
     unit: Optional[str] = Field(default=None)
     label: Optional[str] = Field(default=None, description="Shop section, e.g. 'Frugt og grønt', 'Baby'")
     source: str = Field(default="plan", description="plan, staples or hand")
+    plan_b: Optional[str] = Field(
+        default=None, description="Slug of the Plan B dish this item restocks. Once bought, that dish is Klar."
+    )
 
     @model_validator(mode="after")
     def _ok(self) -> "ItemIn":
@@ -458,6 +491,7 @@ def item_view(i: dict) -> dict:
         "state": ex.get("state"),
         "week": ex.get("week"),
         "top_up": ex.get("top_up") == "yes" or None,
+        "plan_b": ex.get("planb"),
     }
 
 
