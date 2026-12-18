@@ -29,6 +29,11 @@ from .house_model import (
     timers_from_recipe,
     validate_cook_v1,
     week_bounds,
+    WEEK_ENTRY_TYPE,
+    WEEK_TITLE,
+    advance_week,
+    format_week_text,
+    parse_week_text,
 )
 from .mealie import MealieClient
 
@@ -356,6 +361,133 @@ class House:
             "note": note,
         }
 
+    # ------------------------------------------------------------ week record
+
+    async def week_record_entry(self, monday, sunday) -> Optional[dict]:
+        data = await self.m.get(
+            "/api/households/mealplans",
+            {"start_date": monday.isoformat(), "end_date": sunday.isoformat(), "perPage": -1, "include_week_entries": True},
+        )
+        for e in data.get("items", []):
+            if (e.get("entryType") == WEEK_ENTRY_TYPE and _cf(e.get("title") or "") == _cf(WEEK_TITLE)
+                    and e.get("date") == monday.isoformat()):
+                return e
+        return None
+
+    async def write_week_record(self, week_start: str, state: Optional[str], summary: Optional[str]) -> dict:
+        monday, sunday = week_bounds(week_start)
+        e = await self.week_record_entry(monday, sunday)
+        rec = parse_week_text(e.get("text") if e else None)
+        if state:
+            rec = advance_week(rec, state, datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"))
+        if summary is not None:
+            rec["summary"] = summary
+        text = format_week_text(rec["state"], rec["times"], rec["summary"])
+        if e:
+            e["text"] = text
+            e = await self.m.put(f"/api/households/mealplans/{e['id']}", e)
+        else:
+            e = await self.m.post("/api/households/mealplans", {
+                "date": monday.isoformat(), "endDate": sunday.isoformat(), "entryType": WEEK_ENTRY_TYPE,
+                "title": WEEK_TITLE, "text": text,
+            })
+        return {"week": monday.isoformat(), "entry_id": e["id"], **parse_week_text(e.get("text"))}
+
+    async def week_items(self, week_start: str) -> tuple[dict, list[dict]]:
+        sl = await self.list_by_name(WEEK_LIST)
+        items = [i for i in sl.get("listItems") or [] if (i.get("extras") or {}).get("week") in (week_start, None)]
+        return sl, items
+
+    async def week_status(self, week_start: str) -> dict:
+        monday, sunday = week_bounds(week_start)
+        e = await self.week_record_entry(monday, sunday)
+        rec = parse_week_text(e.get("text") if e else None)
+        dinners = await self._week_entries(monday, sunday)
+        events = await self.m.get("/api/recipes/timeline/events", {
+            "queryFilter": f'subject="Lavet" AND timestamp >= "{monday.isoformat()}"', "perPage": 200})
+        cooked: dict[int, int] = {}
+        for ev in events.get("items", []):
+            for part in (ev.get("eventMessage") or "").split():
+                if part.startswith("plan=") and part[5:].isdigit():
+                    cooked[int(part[5:])] = cooked.get(int(part[5:]), 0) + 1
+        menu = []
+        for d in dinners:
+            v = self.plan_view(d)
+            v["cooked"] = d["id"] in cooked
+            menu.append(v)
+        sl = await self.list_by_name(WEEK_LIST)
+        counts: dict[str, int] = {}
+        unassigned = 0
+        for i in sl.get("listItems") or []:
+            ex = i.get("extras") or {}
+            if ex.get("week") is None:
+                unassigned += 1
+                continue
+            if ex.get("week") != monday.isoformat():
+                continue
+            key = "bought" if i.get("checked") and ex.get("state") != "at_home" else (ex.get("state") or "open")
+            counts[key] = counts.get(key, 0) + 1
+        return {
+            "week": monday.isoformat(),
+            "state": rec["state"] or "ingen",
+            "times": rec["times"],
+            "summary": rec["summary"],
+            "menu": menu,
+            "list_counts": counts,
+            "items_without_week": unassigned,
+        }
+
+    async def mark_ordered(self, week_start: str) -> dict:
+        """The one tick Claude makes: the week's in-basket items become bought, and the week Bestilt."""
+        monday, _ = week_bounds(week_start)
+        sl = await self.list_by_name(WEEK_LIST)
+        ticked = []
+        for i in sl.get("listItems") or []:
+            ex = dict(i.get("extras") or {})
+            if i.get("checked") or ex.get("state") != "in_basket" or ex.get("week") not in (monday.isoformat(), None):
+                continue
+            body = dict(i)
+            ex["state"] = "bought"
+            body["extras"], body["checked"] = ex, True
+            await self.m.put(f"/api/households/shopping/items/{i['id']}", body)
+            ticked.append(item_view(i)["text"])
+        rec = await self.write_week_record(monday.isoformat(), "bestilt", None)
+        return {"week": rec["week"], "state": rec["state"], "ticked": len(ticked), "items": ticked,
+                "note": None if ticked else "No items were marked in_basket for this week; nothing was ticked."}
+
+    # ------------------------------------------------------------ tags and categories
+
+    async def rename_organizer(self, kind: str, old: str, new: str) -> dict:
+        path = f"/api/organizers/{kind}"
+        data = await self.m.get(path, {"perPage": -1})
+        hit = next((o for o in data.get("items", []) if _cf(o["name"]) == _cf(old) or o["slug"] == old), None)
+        if hit is None:
+            raise HouseError(f"no {kind[:-1] if kind == 'tags' else 'category'} named '{old}'")
+        clash = next((o for o in data.get("items", []) if _cf(o["name"]) == _cf(new) and o["id"] != hit["id"]), None)
+        if clash:
+            raise HouseError(f"'{new}' already exists; move recipes to it with update_recipe instead of renaming")
+        body = dict(hit)
+        body["name"] = new.strip()
+        out = await self.m.put(f"{path}/{hit['id']}", body)
+        return {"renamed": hit["name"], "to": out.get("name"), "slug": out.get("slug")}
+
+    async def delete_unused_organizers(self, kind: str, names: Optional[list[str]]) -> dict:
+        """Delete tags or categories that no recipe uses. Never touches one in use."""
+        path = f"/api/organizers/{kind}"
+        empty = await self.m.get(f"{path}/empty")
+        empty = empty if isinstance(empty, list) else (empty or {}).get("items", [])
+        wanted = {_cf(n) for n in names} if names else None
+        deleted, kept = [], []
+        for o in empty:
+            if wanted is not None and _cf(o["name"]) not in wanted and o["slug"] not in wanted:
+                continue
+            await self.m.delete(f"{path}/{o['id']}")
+            deleted.append(o["name"])
+        if wanted is not None:
+            gone = {_cf(n) for n in deleted}
+            kept = [n for n in names or [] if _cf(n) not in gone]
+        return {"deleted": deleted, "not_deleted_in_use_or_missing": kept}
+
     # ------------------------------------------------------------ lists
 
     async def list_by_name(self, name: str, create: bool = True) -> dict:
@@ -376,10 +508,23 @@ class House:
         remove_ids: list[str],
         *,
         staples: bool,
+        week_start: Optional[str] = None,
     ) -> dict:
         sl = await self.list_by_name(list_name)
         items = {i["id"]: i for i in sl.get("listItems") or []}
         report: dict[str, Any] = {"list": sl["name"], "added": 0, "updated": 0, "removed": 0, "refused": []}
+
+        # The week the items are for. Once that week is Bestilt, a re-plan only tops up:
+        # food already bought for the week is skipped, and new items are marked top_up.
+        ordered, bought = False, set()
+        if week_start and not staples:
+            monday, sunday = week_bounds(week_start)
+            rec_e = await self.week_record_entry(monday, sunday)
+            ordered = parse_week_text(rec_e.get("text") if rec_e else None)["state"] == "bestilt"
+            for i in items.values():
+                ex = i.get("extras") or {}
+                if i.get("checked") and ex.get("week") in (week_start, None) and ex.get("state") != "at_home":
+                    bought.add(_cf((i.get("food") or {}).get("name") or i.get("note") or ""))
 
         for rid in remove_ids:
             it = items.get(rid)
@@ -387,6 +532,9 @@ class House:
                 report["refused"].append(f"{rid}: not on this list")
                 continue
             src = (it.get("extras") or {}).get("source")
+            if not staples and it.get("checked"):
+                report["refused"].append(f"{rid} ({item_view(it)['text']}): already bought or at home; kept as the week's record")
+                continue
             if not staples and (src in PROTECTED_SOURCES or src is None):
                 report["refused"].append(f"{rid} ({item_view(it)['text']}): added by {src or 'hand'}; never removed")
                 continue
@@ -423,6 +571,9 @@ class House:
         if add:
             payload = []
             for a in add:
+                if ordered and _cf(a.food or a.text or "") in bought:
+                    report.setdefault("skipped_already_bought", []).append(a.food or a.text)
+                    continue
                 b: dict[str, Any] = {
                     "shoppingListId": sl["id"],
                     "checked": False,
@@ -430,6 +581,11 @@ class House:
                     "note": (a.text or "").strip(),
                     "extras": {"source": "staples" if staples else a.source},
                 }
+                if week_start and not staples:
+                    b["extras"]["week"] = week_start
+                    if ordered:
+                        b["extras"]["top_up"] = "yes"
+                        report.setdefault("top_up", []).append(a.food or a.text)
                 if a.food:
                     f = await self.food(a.food)
                     b["foodId"], b["food"] = f["id"], f
@@ -439,7 +595,7 @@ class House:
                 if a.label:
                     b["labelId"] = labels[_cf(a.label)]["id"]
                 payload.append(b)
-            res = await self.m.post("/api/households/shopping/items/create-bulk", payload)
+            res = await self.m.post("/api/households/shopping/items/create-bulk", payload) if payload else {"createdItems": []}
             created = (res or {}).get("createdItems", []) if isinstance(res, dict) else res or []
             merged = len(payload) - len(created)
             report["added"] = len(created)
