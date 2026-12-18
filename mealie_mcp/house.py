@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import unicodedata
-from datetime import datetime, timezone
+from pathlib import Path
+import json
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from .house_model import (
@@ -116,6 +118,36 @@ class House:
         return recipe_house(r, await self.link(r["slug"]))
 
     # ------------------------------------------------------------ recipes
+
+    async def delete_recipe(self, slug: str, confirm_name: str, backup_dir: str) -> dict:
+        """Delete one recipe. Guards: the name must be repeated exactly, the recipe must not be
+        on the menu this week or later, and a JSON copy is saved first so it can be restored."""
+        r = await self.recipe(slug)
+        if _cf(confirm_name) != _cf(r["name"]):
+            raise HouseError(
+                f"confirm_name must be the recipe's exact name, '{r['name']}'. Show it to the user and get their yes first."
+            )
+        monday, _ = week_bounds(date.today().isoformat())
+        plans = await self.m.get("/api/households/mealplans", {
+            "start_date": monday.isoformat(), "end_date": (monday + timedelta(days=60)).isoformat(), "perPage": -1,
+        })
+        on_menu = [p for p in plans.get("items", []) if p.get("recipeId") == r["id"]]
+        if on_menu:
+            weeks = sorted({p["date"] for p in on_menu})
+            raise HouseError(
+                f"'{r['name']}' is on the menu for {', '.join(weeks)}. Take it off the menu with set_week first."
+            )
+        events = await self.m.get("/api/recipes/timeline/events", {
+            "queryFilter": f'recipeId="{r["id"]}"', "perPage": -1,
+        })
+        folder = Path(backup_dir) / "deleted-recipes"
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = folder / f"{r['slug']}-{stamp}.json"
+        backup.write_text(json.dumps({"recipe": r, "timeline": events.get("items", [])}, ensure_ascii=False, indent=1))
+        await self.m.delete(f"/api/recipes/{r['slug']}")
+        return {"deleted": r["name"], "slug": r["slug"], "backup": str(backup),
+                "note": "Mealie has no trash. The backup file on the NAS holds the full recipe and its history."}
 
     async def _write_recipe(
         self,
