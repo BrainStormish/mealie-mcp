@@ -436,7 +436,7 @@ def check_dishes(dishes: list[DishIn], monday: date, sunday: date) -> list[str]:
 
 SOURCES_CLAUDE = ("plan", "staples", "hand")
 PROTECTED_SOURCES = ("siri", "hand")
-STATES = ("in_basket", "at_home", "bought")
+STATES = ("in_basket", "at_home", "bought", "substituted")
 
 
 class ItemIn(BaseModel):
@@ -503,8 +503,8 @@ def item_view(i: dict) -> dict:
 # the app already reads the meal plan, so both see the same record with no extra fetch.
 WEEK_TITLE = "Uge"
 WEEK_ENTRY_TYPE = "side"
-WEEK_STATES = ("planlagt", "tjekket", "i_kurven", "bestilt")
-_STATE_STAMP = {"planlagt": "planlagt", "tjekket": "tjekket", "i_kurven": "kurven", "bestilt": "bestilt"}
+WEEK_STATES = ("planlagt", "tjekket", "i_kurven", "bestilt", "leveret")
+_STATE_STAMP = {"planlagt": "planlagt", "tjekket": "tjekket", "i_kurven": "kurven", "bestilt": "bestilt", "leveret": "leveret"}
 _WEEK_RE = re.compile(r"^week:\s*(.*)$", re.IGNORECASE)
 
 
@@ -529,7 +529,7 @@ def parse_week_text(text: str | None) -> dict[str, Any]:
 
 def format_week_text(state: str | None, times: dict[str, str], summary: str) -> str:
     parts = [f"state={state}"] if state else []
-    parts += [f"{k}={times[k]}" for k in ("planlagt", "tjekket", "kurven", "bestilt") if times.get(k)]
+    parts += [f"{k}={times[k]}" for k in ("planlagt", "tjekket", "kurven", "bestilt", "leveret") if times.get(k)]
     head = "week: " + " ".join(parts) if parts else ""
     return "\n".join(x for x in (head, summary.strip()) if x)
 
@@ -542,7 +542,7 @@ def advance_week(record: dict[str, Any], state: str, now_iso: str) -> dict[str, 
         raise HouseError(f"state must be one of {WEEK_STATES}")
     cur = record.get("state")
     out = {"state": cur, "times": dict(record.get("times") or {}), "summary": record.get("summary") or ""}
-    if cur is None or WEEK_STATES.index(state) >= WEEK_STATES.index(cur) or (state == "planlagt" and cur != "bestilt"):
+    if cur is None or WEEK_STATES.index(state) >= WEEK_STATES.index(cur) or (state == "planlagt" and cur not in ("bestilt", "leveret")):
         out["state"] = state
     out["times"][_STATE_STAMP[state]] = now_iso
     return out
