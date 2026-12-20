@@ -127,7 +127,8 @@ class House:
             raise HouseError(
                 f"confirm_name must be the recipe's exact name, '{r['name']}'. Show it to the user and get their yes first."
             )
-        monday, _ = week_bounds(date.today().isoformat())
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
         plans = await self.m.get("/api/households/mealplans", {
             "start_date": monday.isoformat(), "end_date": (monday + timedelta(days=60)).isoformat(), "perPage": -1,
         })
