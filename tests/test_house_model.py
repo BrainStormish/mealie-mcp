@@ -122,3 +122,29 @@ def test_waits_for_in_cook_v1():
         pass
     else:
         raise AssertionError("a step can't wait for a later or untimed step")
+
+
+def test_delete_recipe_menu_check_any_weekday(tmp_path):
+    import asyncio
+    from datetime import date
+    from mealie_mcp.house import House
+
+    calls = []
+
+    class FakeMealie:
+        async def get(self, path, params=None):
+            calls.append((path, params))
+            if path.startswith("/api/recipes/timeline"):
+                return {"items": []}
+            if path == "/api/households/mealplans":
+                assert date.fromisoformat(params["start_date"]).weekday() == 0
+                return {"items": []}
+            return {"id": "r1", "slug": "torsk", "name": "Torsk"}
+
+        async def delete(self, path, params=None):
+            calls.append(("DELETE", path))
+
+    h = House(FakeMealie(), "https://example.test")
+    out = asyncio.run(h.delete_recipe("torsk", "torsk", str(tmp_path)))
+    assert out["deleted"] == "Torsk" and ("DELETE", "/api/recipes/torsk") in calls
+    assert (tmp_path / "deleted-recipes").exists()
