@@ -59,8 +59,8 @@ mcp = MCPServer(
     instructions=(
         "Tools for the household's Mealie: recipes in the house format (Danish, metric, 2 portions, "
         "steps linked to ingredients, timers checked in code), the week's menu, the shopping list "
-        "Indkøb and the staples list Faste varer. Every recipe is saved with save_recipe; there is no "
-        "delete tool (deleting happens in Mealie's web UI). Never tick shopping items, except through "
+        "Indkøb and the staples list Faste varer. Every recipe is saved with save_recipe. "
+        "delete_recipe removes one recipe at a time, only after the user says yes to that recipe by name. Never tick shopping items, except through "
         "mark_ordered when the user says the order is placed. Start planning and shopping chats with "
         "week_status. Dates are ISO "
         "(YYYY-MM-DD). Recipes are addressed by slug (preferred) or id."
@@ -86,6 +86,7 @@ mcp = MCPServer(
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
 
 # ---------------------------------------------------------------- custom routes
@@ -351,6 +352,15 @@ async def set_rating(slug: str, stars: int) -> dict[str, Any]:
     household dislikes the dish: planning never suggests it again. Overwrites this connector's
     earlier rating of the same recipe."""
     return await house().set_rating(slug, stars)
+
+
+@mcp.tool(annotations=DELETE)
+async def delete_recipe(slug: str, confirm_name: str) -> dict[str, Any]:
+    """Delete ONE recipe from Mealie. Mealie has no trash, so before calling: show the user the
+    recipe's exact name and get an explicit yes for that recipe in this chat. Pass that exact
+    name as confirm_name. One recipe per call and per yes; never loop over a list. Refused while
+    the recipe is on this week's or a later menu. A JSON backup is saved on the NAS first."""
+    return await house().delete_recipe(slug, confirm_name, settings.mcp_data_dir)
 
 
 @mcp.tool(annotations=READ)
