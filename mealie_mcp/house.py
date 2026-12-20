@@ -563,7 +563,7 @@ class House:
         if week_start and not staples:
             monday, sunday = week_bounds(week_start)
             rec_e = await self.week_record_entry(monday, sunday)
-            ordered = parse_week_text(rec_e.get("text") if rec_e else None)["state"] == "bestilt"
+            ordered = parse_week_text(rec_e.get("text") if rec_e else None)["state"] in ("bestilt", "leveret")
             for i in items.values():
                 ex = i.get("extras") or {}
                 if i.get("checked") and ex.get("week") in (week_start, None) and ex.get("state") != "at_home":

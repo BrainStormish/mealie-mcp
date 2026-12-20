@@ -320,7 +320,7 @@ async def write_list(
 @mcp.tool(annotations=READ)
 async def week_status(week_start: str) -> dict[str, Any]:
     """Start every planning or shopping chat here. Returns the week record for the Monday
-    week_start: its state (ingen, planlagt, tjekket, i_kurven, bestilt) with the time of each,
+    week_start: its state (ingen, planlagt, tjekket, i_kurven, bestilt, leveret) with the time of each,
     Claude's summary for the week, the menu with which dishes are cooked, and the Indkøb list's
     counts by state for that week. The app reads the same record."""
     return await house().week_status(week_start)
